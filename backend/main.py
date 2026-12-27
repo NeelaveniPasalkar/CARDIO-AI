@@ -24,18 +24,87 @@ app.add_middleware(
 
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model", "CardioSeg_AI_160.keras")
 CARDIO_MODEL = None
+GRAD_MODEL = None
+GRAD_LAYER_NAME = "conv2d_35"
+
+def apply_jet_colormap(heatmap_01: np.ndarray) -> np.ndarray:
+    """Convert a [0, 1] 2D heatmap into an RGB uint8 jet colormap image."""
+    h = np.clip(heatmap_01, 0.0, 1.0)
+    r = np.clip(1.5 - np.abs(4.0 * h - 3.0), 0.0, 1.0)
+    g = np.clip(1.5 - np.abs(4.0 * h - 2.0), 0.0, 1.0)
+    b = np.clip(1.5 - np.abs(4.0 * h - 1.0), 0.0, 1.0)
+    return (np.stack([r, g, b], axis=-1) * 255.0).astype(np.uint8)
 
 def load_cardio_model():
-    global CARDIO_MODEL
+    global CARDIO_MODEL, GRAD_MODEL, GRAD_LAYER_NAME
     if os.path.exists(MODEL_PATH):
         try:
             import tensorflow as tf
             CARDIO_MODEL = tf.keras.models.load_model(MODEL_PATH, compile=False)
             print(f"✅ Loaded model from {MODEL_PATH}")
+
+            # Cache Grad-CAM sub-model using the last internal Conv2D layer
+            conv_layers = [
+                layer for layer in CARDIO_MODEL.layers
+                if isinstance(layer, tf.keras.layers.Conv2D)
+            ]
+            if conv_layers:
+                target_layer = None
+                for layer in conv_layers:
+                    if layer.name == "conv2d_35":
+                        target_layer = layer
+                        break
+                if target_layer is None:
+                    # Prefer the last internal feature layer before the final classification conv
+                    target_layer = conv_layers[-2] if len(conv_layers) >= 2 else conv_layers[-1]
+                GRAD_LAYER_NAME = target_layer.name
+                GRAD_MODEL = tf.keras.models.Model(
+                    inputs=CARDIO_MODEL.inputs,
+                    outputs=[target_layer.output, CARDIO_MODEL.output]
+                )
+                print(f"✅ Initialized Seg-Grad-CAM on layer '{GRAD_LAYER_NAME}'")
         except Exception as e:
             print(f"⚠️ Could not load model: {e}")
     else:
         print(f"ℹ️ Model not found at {MODEL_PATH}. Place CardioSeg_AI_160.keras in model/ folder.")
+
+def compute_gradcam_overlay(model_input: np.ndarray, resized_img: np.ndarray, preds: np.ndarray, target_size: tuple) -> np.ndarray:
+    """Compute Seg-Grad-CAM overlay for LV (class 3) with fallback to probability saliency."""
+    heatmap = None
+
+    if GRAD_MODEL is not None:
+        try:
+            import tensorflow as tf
+            input_tensor = tf.convert_to_tensor(model_input, dtype=tf.float32)
+            with tf.GradientTape() as tape:
+                conv_outputs, predictions = GRAD_MODEL(input_tensor, training=False)
+                lv_prob = predictions[:, :, :, 3]
+                target = tf.reduce_sum(lv_prob)
+
+            grads = tape.gradient(target, conv_outputs)
+            if grads is not None:
+                pooled_grads = tf.reduce_mean(grads, axis=(1, 2))
+                cam = tf.reduce_sum(conv_outputs[0] * pooled_grads[0], axis=-1)
+                cam = tf.maximum(cam, 0.0)
+                max_val = float(tf.reduce_max(cam))
+                if max_val > 0.0:
+                    cam_np = (cam / max_val).numpy()
+                    heatmap = np.array(
+                        Image.fromarray((cam_np * 255.0).astype(np.uint8)).resize(target_size, Image.BILINEAR)
+                    ) / 255.0
+        except Exception as e:
+            print(f"⚠️ Grad-CAM computation fallback: {e}")
+
+    if heatmap is None:
+        # Fallback saliency derived directly from LV + Myocardium predicted probabilities
+        sal = np.clip(preds[:, :, 3] + 0.5 * preds[:, :, 2], 0.0, 1.0)
+        sal_max = float(sal.max())
+        heatmap = sal / sal_max if sal_max > 0.0 else np.zeros(target_size, dtype=np.float32)
+
+    base_rgb = np.stack([resized_img * 255.0] * 3, axis=-1).astype(np.float32)
+    jet_rgb = apply_jet_colormap(heatmap).astype(np.float32)
+    blended = (0.5 * base_rgb + 0.5 * jet_rgb).clip(0, 255).astype(np.uint8)
+    return blended
 
 @app.on_event("startup")
 def startup():
@@ -153,6 +222,9 @@ async def predict_mri(
             (1 - alpha) * overlay_rgb[mask_active] + alpha * color_mask[mask_active]
         ).astype(np.uint8)
 
+        # Seg-Grad-CAM saliency overlay (LV = class 3)
+        gradcam_rgb = compute_gradcam_overlay(model_input, resized_img, preds, target_size)
+
         # Uncertainty map (Shannon Entropy H = - sum p log p)
         epsilon = 1e-8
         entropy = -np.sum(preds * np.log(preds + epsilon), axis=-1)
@@ -168,6 +240,7 @@ async def predict_mri(
         raw_b64 = to_b64(Image.fromarray((resized_img * 255).astype(np.uint8)))
         overlay_b64 = to_b64(Image.fromarray(overlay_rgb))
         mask_b64 = to_b64(Image.fromarray(color_mask))
+        gradcam_b64 = to_b64(Image.fromarray(gradcam_rgb))
         unc_b64 = to_b64(entropy_img)
 
         status_text = "Normal Systolic Function" if lvef_pct >= 53 else (
@@ -197,10 +270,12 @@ async def predict_mri(
                 "myocardium_red": myo_voxels,
                 "lv_green": lv_voxels
             },
+            "gradcam_layer": GRAD_LAYER_NAME,
             "images": {
                 "raw_mri": raw_b64,
                 "overlay": overlay_b64,
                 "mask_only": mask_b64,
+                "gradcam": gradcam_b64,
                 "uncertainty_map": unc_b64
             }
         })
