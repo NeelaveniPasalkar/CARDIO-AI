@@ -31,7 +31,15 @@ INFERENCE_LOCK = asyncio.Lock()
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model", "CardioSeg_AI_160.keras")
 CARDIO_MODEL = None
 GRAD_MODEL = None
-GRAD_LAYER_NAME = "conv2d_35"
+GRAD_LAYER_NAME = "conv2d_71"
+
+# Full GradientTape Seg-Grad-CAM spikes RAM past Render Free Tier's 512 MB limit (causing 502 OOM).
+# Disable by default on Render; keep enabled locally or when ENABLE_GRADCAM=true is set.
+_gradcam_env = os.getenv("ENABLE_GRADCAM")
+if _gradcam_env is not None:
+    ENABLE_GRADCAM = _gradcam_env.strip().lower() in ("1", "true", "yes")
+else:
+    ENABLE_GRADCAM = os.getenv("RENDER") is None
 
 def apply_jet_colormap(heatmap_01: np.ndarray) -> np.ndarray:
     """Convert a [0, 1] 2D heatmap into an RGB uint8 jet colormap image."""
@@ -49,26 +57,30 @@ def load_cardio_model():
             CARDIO_MODEL = tf.keras.models.load_model(MODEL_PATH, compile=False)
             print(f"✅ Loaded model from {MODEL_PATH}")
 
-            # Cache Grad-CAM sub-model using the last internal Conv2D layer
-            conv_layers = [
-                layer for layer in CARDIO_MODEL.layers
-                if isinstance(layer, tf.keras.layers.Conv2D)
-            ]
-            if conv_layers:
-                target_layer = None
-                for layer in conv_layers:
-                    if layer.name == "conv2d_35":
-                        target_layer = layer
-                        break
-                if target_layer is None:
-                    # Prefer the last internal feature layer before the final classification conv
-                    target_layer = conv_layers[-2] if len(conv_layers) >= 2 else conv_layers[-1]
-                GRAD_LAYER_NAME = target_layer.name
-                GRAD_MODEL = tf.keras.models.Model(
-                    inputs=CARDIO_MODEL.inputs,
-                    outputs=[target_layer.output, CARDIO_MODEL.output]
-                )
-                print(f"✅ Initialized Seg-Grad-CAM on layer '{GRAD_LAYER_NAME}'")
+            # Only build Grad-CAM sub-model when ENABLE_GRADCAM is true (saves RAM on low-memory hosts)
+            if ENABLE_GRADCAM:
+                conv_layers = [
+                    layer for layer in CARDIO_MODEL.layers
+                    if isinstance(layer, tf.keras.layers.Conv2D)
+                ]
+                if conv_layers:
+                    target_layer = None
+                    for layer in conv_layers:
+                        if layer.name == "conv2d_35":
+                            target_layer = layer
+                            break
+                    if target_layer is None:
+                        target_layer = conv_layers[-2] if len(conv_layers) >= 2 else conv_layers[-1]
+                    GRAD_LAYER_NAME = target_layer.name
+                    GRAD_MODEL = tf.keras.models.Model(
+                        inputs=CARDIO_MODEL.inputs,
+                        outputs=[target_layer.output, CARDIO_MODEL.output]
+                    )
+                    print(f"✅ Initialized Seg-Grad-CAM on layer '{GRAD_LAYER_NAME}'")
+            else:
+                GRAD_LAYER_NAME = "prob_saliency"
+                print("ℹ️ ENABLE_GRADCAM is off (low-RAM mode); using probability saliency heatmap.")
+            gc.collect()
         except Exception as e:
             print(f"⚠️ Could not load model: {e}")
     else:
