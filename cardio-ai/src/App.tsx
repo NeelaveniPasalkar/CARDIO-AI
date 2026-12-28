@@ -67,86 +67,86 @@ export const App: React.FC = () => {
     const scanMatch = file.name.match(/test_mri_(\d+)/i);
     const scanNum = scanMatch ? parseInt(scanMatch[1], 10) : 1;
 
-    // If backend is active, send to FastAPI endpoint
-    if (backendLive) {
-      try {
-        const res = await runPredictMRI(file);
-        if (res && res.hemodynamics) {
-          const h = res.hemodynamics;
-          const updatedMetrics: CardiacMetrics = {
-            edv: h.edv_ml,
-            esv: h.esv_ml,
-            sv: h.sv_ml,
-            lvef: h.lvef_percent,
-            cardiacOutput: h.cardiac_output_l_min,
-            myocardialMass: h.myocardial_mass_g,
-            rvEdv: h.rv_edv_ml,
-            rvEsv: h.rv_esv_ml,
-            rvef: h.rvef_percent,
-            status: h.clinical_status,
-            statusColor: h.lvef_percent >= 53 ? '#10B981' : '#EF4444',
-            interpretation: `Analysis of uploaded MRI scan: LV EDV ${h.edv_ml} mL, LV ESV ${h.esv_ml} mL, LVEF ${h.lvef_percent}%.`,
-            modelMetrics: {
-              architecture: 'CardioSeg_AI_160 Boundary-Aware U-Net',
-              overallDice: 0.852,
-              lvDice: 0.941,
-              myoDice: 0.795,
-              rvDice: 0.804,
-              boundaryF1: 0.887,
-              meanUncertainty: 0.042,
-              inferenceTimeMs: 115,
-            },
-          };
+    // Always attempt live backend inference (avoids race condition if /health probe is still pending)
+    try {
+      const res = await runPredictMRI(file);
+      if (res && res.hemodynamics) {
+        setBackendLive(true);
+        const h = res.hemodynamics;
+        const updatedMetrics: CardiacMetrics = {
+          edv: h.edv_ml,
+          esv: h.esv_ml,
+          sv: h.sv_ml,
+          lvef: h.lvef_percent,
+          cardiacOutput: h.cardiac_output_l_min,
+          myocardialMass: h.myocardial_mass_g,
+          rvEdv: h.rv_edv_ml,
+          rvEsv: h.rv_esv_ml,
+          rvef: h.rvef_percent,
+          status: h.clinical_status,
+          statusColor: h.lvef_percent >= 53 ? '#10B981' : '#EF4444',
+          interpretation: `Analysis of uploaded MRI scan: LV EDV ${h.edv_ml} mL, LV ESV ${h.esv_ml} mL, LVEF ${h.lvef_percent}%.`,
+          modelMetrics: {
+            architecture: 'CardioSeg_AI_160 Boundary-Aware U-Net',
+            overallDice: 0.852,
+            lvDice: 0.941,
+            myoDice: 0.795,
+            rvDice: 0.804,
+            boundaryF1: 0.887,
+            meanUncertainty: 0.042,
+            inferenceTimeMs: 115,
+          },
+        };
 
-          const dynamicSlice: SliceData = {
-            sliceIndex: scanNum,
-            mriUrl: res.images?.raw_mri || previewUrl,
-            maskUrl: res.images?.mask_only || '/assets/cardiac/slice_mask_clean.png',
-            overlayUrl: res.images?.overlay || '/assets/cardiac/slice_overlay_clean.png',
-            edMriUrl: res.images?.raw_mri || previewUrl,
-            edMaskUrl: res.images?.mask_only || '/assets/cardiac/ed_seg.png',
-            esMriUrl: res.images?.raw_mri || previewUrl,
-            esMaskUrl: res.images?.mask_only || '/assets/cardiac/es_seg.png',
-            gradcamUrl: res.images?.gradcam || res.images?.overlay || previewUrl,
-            uncertaintyUrl: res.images?.uncertainty_map || res.images?.raw_mri || previewUrl,
-            uncertaintyOverlayUrl: res.images?.uncertainty_map || res.images?.overlay || previewUrl,
-            probRvUrl: '/assets/cardiac/prob_rv.png',
-            probMyoUrl: '/assets/cardiac/prob_myo.png',
-            probLvUrl: '/assets/cardiac/prob_lv.png',
-            lvAreaCm2: 24.5,
-            myoAreaCm2: 15.2,
-            rvAreaCm2: 20.1,
-          };
+        const dynamicSlice: SliceData = {
+          sliceIndex: scanNum,
+          mriUrl: res.images?.raw_mri || previewUrl,
+          maskUrl: res.images?.mask_only || '/assets/cardiac/slice_mask_clean.png',
+          overlayUrl: res.images?.overlay || '/assets/cardiac/slice_overlay_clean.png',
+          edMriUrl: res.images?.raw_mri || previewUrl,
+          edMaskUrl: res.images?.mask_only || '/assets/cardiac/ed_seg.png',
+          esMriUrl: res.images?.raw_mri || previewUrl,
+          esMaskUrl: res.images?.mask_only || '/assets/cardiac/es_seg.png',
+          gradcamUrl: res.images?.gradcam || res.images?.overlay || previewUrl,
+          uncertaintyUrl: res.images?.uncertainty_map || res.images?.raw_mri || previewUrl,
+          uncertaintyOverlayUrl: res.images?.uncertainty_map || res.images?.overlay || previewUrl,
+          probRvUrl: '/assets/cardiac/prob_rv.png',
+          probMyoUrl: '/assets/cardiac/prob_myo.png',
+          probLvUrl: '/assets/cardiac/prob_lv.png',
+          lvAreaCm2: 24.5,
+          myoAreaCm2: 15.2,
+          rvAreaCm2: 20.1,
+        };
 
-          setActiveDataset({
-            patient: {
-              id: fileNameClean,
-              name: `MRI Scan (${file.name})`,
-              age: 54,
-              gender: 'Male',
-              weightKg: 78,
-              heightCm: 176,
-              heartRate: 72,
-              examDate: new Date().toISOString().split('T')[0],
-              scanner: 'Cardiac MRI 1.5T',
-              voxelSpacing: { dx: 1.5625, dy: 1.5625, dz: 10.0 },
-              condition: h.lvef_percent < 50 ? 'Dilated Cardiomyopathy (DCM)' : 'Normal',
-              indication: 'Cardiac MRI short-axis diagnostic evaluation',
-              acdcCohortId: fileNameClean,
-            },
-            metrics: updatedMetrics,
-            slices: [dynamicSlice],
-            ahaSegments: SAMPLE_PATIENTS[0].ahaSegments,
-          });
+        setActiveDataset({
+          patient: {
+            id: fileNameClean,
+            name: `MRI Scan (${file.name})`,
+            age: 54,
+            gender: 'Male',
+            weightKg: 78,
+            heightCm: 176,
+            heartRate: 72,
+            examDate: new Date().toISOString().split('T')[0],
+            scanner: 'Cardiac MRI 1.5T',
+            voxelSpacing: { dx: 1.5625, dy: 1.5625, dz: 10.0 },
+            condition: h.lvef_percent < 50 ? 'Dilated Cardiomyopathy (DCM)' : 'Normal',
+            indication: 'Cardiac MRI short-axis diagnostic evaluation',
+            acdcCohortId: fileNameClean,
+          },
+          metrics: updatedMetrics,
+          slices: [dynamicSlice],
+          ahaSegments: SAMPLE_PATIENTS[0].ahaSegments,
+        });
 
-          setScanTitle(file.name);
-          setAppStep('results');
-          setCurrentSliceIndex(0);
-          return;
-        }
-      } catch (err) {
-        console.warn('Backend inference failed, using model pipeline:', err);
+        setScanTitle(file.name);
+        setAppStep('results');
+        setCurrentSliceIndex(0);
+        return;
       }
+    } catch (err) {
+      setBackendLive(false);
+      console.warn('Backend inference failed, using model pipeline:', err);
     }
 
     // Model pipeline for uploaded image

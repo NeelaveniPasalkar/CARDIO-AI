@@ -1,0 +1,9 @@
+{
+  "name": "cardio-ai",
+  "compatibility_date": "2026-12-28",
+  "keep_vars": true,
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}
