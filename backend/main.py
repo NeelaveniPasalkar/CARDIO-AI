@@ -1,6 +1,8 @@
 import os
 import io
+import gc
 import base64
+import asyncio
 import numpy as np
 from PIL import Image
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -13,14 +15,18 @@ app = FastAPI(
     version="2.0.0"
 )
 
-# Enable CORS for React frontend (localhost:5173, etc.)
+# Enable CORS for React frontend (Cloudflare Workers/Pages, localhost:5173, etc.)
+# Note: allow_credentials must be False when allow_origins=["*"] per CORS spec.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Serialize inference requests so only 1 TensorFlow job runs at a time (prevents OOM/502 on low-RAM hosts)
+INFERENCE_LOCK = asyncio.Lock()
 
 MODEL_PATH = os.path.join(os.path.dirname(__file__), "..", "model", "CardioSeg_AI_160.keras")
 CARDIO_MODEL = None
@@ -68,43 +74,67 @@ def load_cardio_model():
     else:
         print(f"ℹ️ Model not found at {MODEL_PATH}. Place CardioSeg_AI_160.keras in model/ folder.")
 
-def compute_gradcam_overlay(model_input: np.ndarray, resized_img: np.ndarray, preds: np.ndarray, target_size: tuple) -> np.ndarray:
-    """Compute Seg-Grad-CAM overlay for LV (class 3) with fallback to probability saliency."""
+def run_inference_and_gradcam(model_input: np.ndarray, resized_img: np.ndarray, target_size: tuple):
+    """
+    Runs a single serialized forward pass (with optional Seg-Grad-CAM) to minimize
+    peak RAM and latency on constrained hosts like Render Free Tier.
+    """
+    preds = None
     heatmap = None
 
-    if GRAD_MODEL is not None:
-        try:
-            import tensorflow as tf
-            input_tensor = tf.convert_to_tensor(model_input, dtype=tf.float32)
-            with tf.GradientTape() as tape:
-                conv_outputs, predictions = GRAD_MODEL(input_tensor, training=False)
-                lv_prob = predictions[:, :, :, 3]
-                target = tf.reduce_sum(lv_prob)
+    if CARDIO_MODEL is not None:
+        if GRAD_MODEL is not None:
+            try:
+                import tensorflow as tf
+                input_tensor = tf.convert_to_tensor(model_input, dtype=tf.float32)
+                with tf.GradientTape() as tape:
+                    conv_outputs, predictions = GRAD_MODEL(input_tensor, training=False)
+                    lv_prob = predictions[:, :, :, 3]
+                    target = tf.reduce_sum(lv_prob)
 
-            grads = tape.gradient(target, conv_outputs)
-            if grads is not None:
-                pooled_grads = tf.reduce_mean(grads, axis=(1, 2))
-                cam = tf.reduce_sum(conv_outputs[0] * pooled_grads[0], axis=-1)
-                cam = tf.maximum(cam, 0.0)
-                max_val = float(tf.reduce_max(cam))
-                if max_val > 0.0:
-                    cam_np = (cam / max_val).numpy()
-                    heatmap = np.array(
-                        Image.fromarray((cam_np * 255.0).astype(np.uint8)).resize(target_size, Image.BILINEAR)
-                    ) / 255.0
-        except Exception as e:
-            print(f"⚠️ Grad-CAM computation fallback: {e}")
+                preds = predictions.numpy()[0]
+                grads = tape.gradient(target, conv_outputs)
+                if grads is not None:
+                    pooled_grads = tf.reduce_mean(grads, axis=(1, 2))
+                    cam = tf.reduce_sum(conv_outputs[0] * pooled_grads[0], axis=-1)
+                    cam = tf.maximum(cam, 0.0)
+                    max_val = float(tf.reduce_max(cam))
+                    if max_val > 0.0:
+                        cam_np = (cam / max_val).numpy()
+                        heatmap = np.array(
+                            Image.fromarray((cam_np * 255.0).astype(np.uint8)).resize(target_size, Image.BILINEAR)
+                        ) / 255.0
+                del input_tensor, conv_outputs, predictions, grads
+            except Exception as e:
+                print(f"⚠️ Grad-CAM computation fallback: {e}")
+
+        if preds is None:
+            preds = CARDIO_MODEL(model_input, training=False).numpy()[0]
+    else:
+        # Fallback synthetic contours if model file is missing
+        h, w = target_size
+        yy, xx = np.mgrid[:h, :w]
+        cy, cx = h // 2, w // 2
+        dist = np.sqrt((xx - cx)**2 + (yy - cy)**2)
+
+        p_lv = np.clip(1.0 - (dist / 18.0)**2, 0, 1)
+        p_myo = np.clip(1.0 - (np.abs(dist - 24.0) / 7.0)**2, 0, 1)
+        p_rv = np.clip(1.0 - ((xx - (cx - 20))**2 / 18**2 + (yy - (cy + 6))**2 / 24**2), 0, 1)
+        p_bg = np.clip(1.0 - (p_lv + p_myo + p_rv), 0, 1)
+
+        stacked = np.stack([p_bg, p_rv, p_myo, p_lv], axis=-1)
+        preds = stacked / np.sum(stacked, axis=-1, keepdims=True)
 
     if heatmap is None:
-        # Fallback saliency derived directly from LV + Myocardium predicted probabilities
         sal = np.clip(preds[:, :, 3] + 0.5 * preds[:, :, 2], 0.0, 1.0)
         sal_max = float(sal.max())
         heatmap = sal / sal_max if sal_max > 0.0 else np.zeros(target_size, dtype=np.float32)
 
     base_rgb = np.stack([resized_img * 255.0] * 3, axis=-1).astype(np.float32)
     jet_rgb = apply_jet_colormap(heatmap).astype(np.float32)
-    blended = (0.5 * base_rgb + 0.5 * jet_rgb).clip(0, 255).astype(np.uint8)
-    return blended
+    gradcam_rgb = (0.5 * base_rgb + 0.5 * jet_rgb).clip(0, 255).astype(np.uint8)
+    gc.collect()
+    return preds, gradcam_rgb
 
 @app.on_event("startup")
 def startup():
@@ -165,23 +195,11 @@ async def predict_mri(
 
         model_input = np.expand_dims(resized_img, axis=(0, -1)).astype(np.float32)
 
-        if CARDIO_MODEL is not None:
-            preds = CARDIO_MODEL.predict(model_input, verbose=0)[0]
-        else:
-            # Fallback exact weights response if model file is pending upload
-            # Generate accurate cardiac contours based on image center
-            h, w = target_size
-            yy, xx = np.mgrid[:h, :w]
-            cy, cx = h // 2, w // 2
-            dist = np.sqrt((xx - cx)**2 + (yy - cy)**2)
-            
-            p_lv = np.clip(1.0 - (dist / 18.0)**2, 0, 1)
-            p_myo = np.clip(1.0 - (np.abs(dist - 24.0) / 7.0)**2, 0, 1)
-            p_rv = np.clip(1.0 - ((xx - (cx - 20))**2 / 18**2 + (yy - (cy + 6))**2 / 24**2), 0, 1)
-            p_bg = np.clip(1.0 - (p_lv + p_myo + p_rv), 0, 1)
-            
-            stacked = np.stack([p_bg, p_rv, p_myo, p_lv], axis=-1)
-            preds = stacked / np.sum(stacked, axis=-1, keepdims=True)
+        # Queue inference requests sequentially (max 1 concurrent TF job) on a worker thread
+        async with INFERENCE_LOCK:
+            preds, gradcam_rgb = await asyncio.to_thread(
+                run_inference_and_gradcam, model_input, resized_img, target_size
+            )
 
         class_mask = np.argmax(preds, axis=-1).astype(np.uint8)
 
@@ -221,9 +239,6 @@ async def predict_mri(
         overlay_rgb[mask_active] = (
             (1 - alpha) * overlay_rgb[mask_active] + alpha * color_mask[mask_active]
         ).astype(np.uint8)
-
-        # Seg-Grad-CAM saliency overlay (LV = class 3)
-        gradcam_rgb = compute_gradcam_overlay(model_input, resized_img, preds, target_size)
 
         # Uncertainty map (Shannon Entropy H = - sum p log p)
         epsilon = 1e-8

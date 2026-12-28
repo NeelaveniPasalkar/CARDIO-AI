@@ -47,13 +47,12 @@ export const App: React.FC = () => {
   const [backendLive, setBackendLive] = useState<boolean>(false);
 
   useEffect(() => {
+    // Probe backend once on load (avoids spamming /health and triggering 429 rate limits on Render)
     const probe = async () => {
       const isUp = await checkBackendHealth();
       setBackendLive(isUp);
     };
     probe();
-    const interval = setInterval(probe, 6000);
-    return () => clearInterval(interval);
   }, []);
 
   // Handle Analysis Start from UploadHero
